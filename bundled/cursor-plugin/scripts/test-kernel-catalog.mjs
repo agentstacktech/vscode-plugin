@@ -30,13 +30,25 @@ import {
   readPinnedTenantProjectId,
   PROJECT_PIN_FILENAME,
   formatAgentstackStatusCard,
+  describeMcpWriteCapGap,
 } from '../plugins/agentstack/lib/plugin-kernel/mcpConfig.mjs';
+import {
+  buildPluginRuntimeMcpConfig,
+  oauthOnlyPluginRuntimeMcpConfig,
+  pluginMcpRuntimeCacheError,
+} from '../plugins/agentstack/lib/plugin-kernel/pluginMcpRuntimeSync.mjs';
 import {
   evaluateSingleToolSurface,
   MCP_EXECUTE_TOOL_CANONICAL,
+  minimalExecuteToolFixture,
   toolsCallErrorDetail,
+  interpretPluginCacheProbe,
+  pluginCacheMcpPostContext,
 } from './lib/mcpSurfaceProbe.mjs';
-import { extractMcpAction } from '../plugins/agentstack/lib/plugin-kernel/extractMcpAction.mjs';
+import {
+  extractMcpAction,
+  extractMcpExecuteSteps,
+} from '../plugins/agentstack/lib/plugin-kernel/extractMcpAction.mjs';
 import { loadConfidentialClient, beginDeviceLoginLock, endDeviceLoginLock, isDeviceLoginLockBusy } from '../plugins/agentstack/lib/plugin-kernel/deviceCodeClient.mjs';
 
 const catalog = {
@@ -81,6 +93,21 @@ assert.equal(
 );
 assert.equal(buildTenantCapabilitySnapshot(mixed, { now: 42, catalogEtag: 'def456' }).catalog_etag, 'def456');
 
+const jwtHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+const jwtPatPayload = Buffer.from(
+  JSON.stringify({ type: 'user_api_key', user_id: 7, service_caps: ['mcp_read'], exp: 9999999999 }),
+).toString('base64url');
+const fixturePatJwt = `${jwtHeader}.${jwtPatPayload}.sig`;
+
+assert.throws(
+  () =>
+    applyAgentstackMcpBearer(
+      { mcpServers: { agentstack: { headers: {} } } },
+      { accessToken: 'opaque-not-jwt', baseUrl: 'https://agentstack.tech' },
+    ),
+  /user_api_key PAT/,
+);
+
 const cfg = applyAgentstackMcpBearer(
   {
     mcpServers: {
@@ -92,11 +119,11 @@ const cfg = applyAgentstackMcpBearer(
       },
     },
   },
-  { accessToken: 'tok', baseUrl: 'https://agentstack.tech' },
+  { accessToken: fixturePatJwt, baseUrl: 'https://agentstack.tech' },
 );
 assert.equal(cfg.mcpServers.agentstack.type, 'streamable-http');
 assert.equal(cfg.mcpServers.agentstack.url, 'https://agentstack.tech/mcp');
-assert.equal(cfg.mcpServers.agentstack.headers.Authorization, 'Bearer tok');
+assert.equal(cfg.mcpServers.agentstack.headers.Authorization, `Bearer ${fixturePatJwt}`);
 assert.equal(cfg.mcpServers.agentstack.headers['X-API-Key'], undefined);
 assert.equal(cfg.mcpServers.agentstack.tools, undefined);
 
@@ -139,7 +166,19 @@ assert.deepEqual(stripLeanServerKeys({ url: 'https://x/mcp', tools: {}, baseUrl:
   url: 'https://x/mcp',
 });
 
-assert.equal(evaluateSingleToolSurface([{ name: MCP_EXECUTE_TOOL_CANONICAL }]).ok, true);
+assert.equal(evaluateSingleToolSurface([minimalExecuteToolFixture()]).ok, true);
+const unsignedCache = pluginCacheMcpPostContext({
+  mcpServers: { agentstack: { type: 'streamable-http', url: 'https://agentstack.tech/mcp' } },
+});
+assert.equal(unsignedCache.signed, false);
+assert.equal(
+  interpretPluginCacheProbe({
+    signed: false,
+    toolCount: 1,
+    surface: evaluateSingleToolSurface([minimalExecuteToolFixture()]),
+  }).cursorLikelyZeroTools,
+  false,
+);
 assert.equal(evaluateSingleToolSurface([{ name: 'a' }, { name: 'b' }]).ok, false);
 assert.match(
   toolsCallErrorDetail({
@@ -162,7 +201,12 @@ const payload = Buffer.from(
   JSON.stringify({ type: 'user_api_key', user_id: 7, service_caps: null, exp: 9999999999 }),
 ).toString('base64url');
 const fakeJwt = `${header}.${payload}.sig`;
+const validPatPayload = Buffer.from(
+  JSON.stringify({ type: 'user_api_key', user_id: 7, service_caps: ['mcp_read'], exp: 9999999999 }),
+).toString('base64url');
+const fakePatJwt = `${header}.${validPatPayload}.sig`;
 assert.equal(decodeJwtPayload(fakeJwt).type, 'user_api_key');
+assert.equal(decodeJwtPayload(fakePatJwt).type, 'user_api_key');
 assert.equal(isTenantProjectId(1), false);
 assert.equal(isTenantProjectId(1444), true);
 const described = describeAgentstackMcpAuth({
@@ -178,6 +222,34 @@ assert.equal(AUTHORIZE_SLASH, '/agentstack-authorize');
 assert.equal(describeAgentstackAuthGate(null).kind, 'unsigned');
 assert.match(describeAgentstackAuthGate(null).additionalContext, /agentstack-authorize/);
 assert.equal(describeAgentstackAuthGate({ mcpServers: { agentstack: { headers: { Authorization: `Bearer ${fakeJwt}` } } } }).kind, 'null_caps');
+const sessionPayload = Buffer.from(
+  JSON.stringify({ type: 'user_token', user_id: 1, service_caps: null, exp: 9999999999 }),
+).toString('base64url');
+const sessionJwt = `${header}.${sessionPayload}.sig`;
+const sessionGate = describeAgentstackAuthGate({
+  mcpServers: { agentstack: { headers: { Authorization: `Bearer ${sessionJwt}`, 'X-Project-ID': '1444' } } },
+});
+assert.equal(sessionGate.kind, 'ok');
+assert.equal(sessionGate.authMode, 'session_jwt');
+const apiKeyWins = describeAgentstackAuthGate({
+  mcpServers: {
+    agentstack: {
+      headers: { Authorization: `Bearer ${fakeJwt}`, 'X-API-Key': 'ask_admin_fixture', 'X-Project-ID': '1444' },
+    },
+  },
+});
+assert.equal(apiKeyWins.kind, 'ok');
+assert.equal(apiKeyWins.authMode, 'api_key');
+assert.equal(
+  agentstackAuthHeaders({
+    mcpServers: {
+      agentstack: {
+        headers: { Authorization: `Bearer ${fakeJwt}`, 'X-API-Key': 'ask_admin_fixture' },
+      },
+    },
+  })['X-API-Key'],
+  'ask_admin_fixture',
+);
 assert.equal(
   describeAgentstackAuthGate({
     mcpServers: { agentstack: { headers: { Authorization: 'Bearer ${AGENTSTACK_ACCESS_TOKEN}' } } },
@@ -201,6 +273,15 @@ assert.match(
 );
 assert.match(formatAgentstackStatusCard({ gateKind: 'unsigned' }), /agentstack-authorize/);
 
+assert.equal(
+  describeMcpWriteCapGap({
+    mcpServers: {
+      agentstack: { headers: { Authorization: `Bearer ${fakeJwt}` } },
+    },
+  }).missing,
+  true,
+);
+
 assert.equal(pluginMcpPointerError({ mcpServers: './mcp.json' }), null);
 assert.match(pluginMcpPointerError({ mcpServers: { agentstack: {} } }), /string path/);
 assert.equal(
@@ -209,6 +290,39 @@ assert.equal(
   }),
   null,
 );
+
+const runtimeCfg = buildPluginRuntimeMcpConfig({
+  mcpServers: {
+    agentstack: {
+      headers: { Authorization: `Bearer ${fakePatJwt}`, 'X-Project-ID': '1444' },
+    },
+  },
+});
+assert.ok(runtimeCfg.mcpServers.agentstack.headers.Authorization.startsWith('Bearer '));
+assert.throws(
+  () =>
+    buildPluginRuntimeMcpConfig({
+      mcpServers: { agentstack: { headers: { Authorization: `Bearer ${fakeJwt}`, 'X-Project-ID': '1444' } } },
+    }),
+  /mirrorable|PAT|service_caps/,
+);
+assert.match(
+  pluginMcpRuntimeCacheError({
+    mcpServers: {
+      agentstack: {
+        type: 'streamable-http',
+        url: 'https://agentstack.tech/mcp',
+        headers: { Authorization: `Bearer ${fakeJwt}` },
+      },
+    },
+  }),
+  /service_caps|PAT/,
+);
+assert.equal(pluginMcpRuntimeCacheError(runtimeCfg), null);
+assert.match(pluginMcpOAuthError(runtimeCfg), /Authorization/);
+const oauthOnly = oauthOnlyPluginRuntimeMcpConfig({ baseUrl: 'https://agentstack.tech' });
+assert.equal(oauthOnly.mcpServers.agentstack.headers.Authorization, undefined);
+assert.equal(pluginMcpOAuthError(oauthOnly), null);
 assert.match(
   pluginMcpOAuthError({
     mcpServers: {
@@ -232,15 +346,15 @@ const keptPin = applyAgentstackMcpBearer(
       },
     },
   },
-  { accessToken: 'tok2', baseUrl: 'https://agentstack.tech', projectId: 1 },
+  { accessToken: fixturePatJwt, baseUrl: 'https://agentstack.tech', projectId: 1 },
 );
-assert.equal(keptPin.mcpServers.agentstack.headers['X-Project-ID'], '1444');
+assert.equal(keptPin.mcpServers.agentstack.headers['X-Project-ID'], '1');
 
 const droppedEco = applyAgentstackMcpBearer(
   { mcpServers: { agentstack: { headers: { 'X-Project-ID': '1' } } } },
-  { accessToken: 'tok3', baseUrl: 'https://agentstack.tech', projectId: 1 },
+  { accessToken: fixturePatJwt, baseUrl: 'https://agentstack.tech', projectId: 1 },
 );
-assert.equal(droppedEco.mcpServers.agentstack.headers['X-Project-ID'], undefined);
+assert.equal(droppedEco.mcpServers.agentstack.headers['X-Project-ID'], '1');
 
 const scrubbed = normalizeAgentstackMcpConfig(
   {
@@ -254,20 +368,19 @@ const scrubbed = normalizeAgentstackMcpConfig(
   },
   { baseUrl: 'https://agentstack.tech' },
 );
-assert.equal(scrubbed.cfg.mcpServers.agentstack.headers['X-Project-ID'], undefined);
-assert.equal(scrubbed.changed, true);
+assert.equal(scrubbed.cfg.mcpServers.agentstack.headers['X-Project-ID'], '1');
 assert.equal(
   normalizeAgentstackMcpConfig(scrubbed.cfg, {
     baseUrl: 'https://agentstack.tech',
     projectId: 1444,
   }).cfg.mcpServers.agentstack.headers['X-Project-ID'],
-  '1444',
+  '1',
 );
 assert.equal(
   agentstackAuthHeaders({
     mcpServers: { agentstack: { headers: { Authorization: 'Bearer x', 'X-Project-ID': '1' } } },
   })['X-Project-ID'],
-  undefined,
+  '1',
 );
 
 assert.equal(
@@ -281,6 +394,17 @@ assert.equal(
 assert.equal(
   extractMcpAction({ params: { steps: [{ action: 'auth.login' }] } }),
   'auth.login',
+);
+
+assert.deepEqual(
+  extractMcpExecuteSteps({
+    arguments: {
+      params: {
+        steps: [{ action: 'auth.switch_project' }, { action: 'projects.get_stats' }],
+      },
+    },
+  }),
+  ['auth.switch_project', 'projects.get_stats'],
 );
 
 const prevDcr = process.env.AGENTSTACK_OAUTH_USE_DCR;
@@ -300,10 +424,16 @@ try {
   if (prevSecret !== undefined) process.env.AGENTSTACK_OAUTH_CLIENT_SECRET = prevSecret;
 }
 
-assert.equal(gateNeedsDeviceLogin('unsigned'), true);
+assert.equal(gateNeedsDeviceLogin('unsigned'), false);
+assert.equal(gateNeedsDeviceLogin('unsigned', { includeUnsigned: true }), true);
 assert.equal(gateNeedsDeviceLogin('placeholder'), true);
 assert.equal(gateNeedsDeviceLogin('null_caps'), true);
 assert.equal(gateNeedsDeviceLogin('ok'), false);
+assert.equal(shouldAutoDeviceLogin('unsigned', { fromHook: true }), false);
+assert.equal(
+  shouldAutoDeviceLogin('unsigned', { fromHook: true, includeUnsigned: true }),
+  true,
+);
 assert.equal(shouldAutoDeviceLogin('null_caps', { fromHook: false }), false);
 assert.equal(shouldAutoDeviceLogin('null_caps', { fromHook: true, disable: true }), false);
 assert.equal(shouldAutoDeviceLogin('null_caps', { fromHook: true }), true);

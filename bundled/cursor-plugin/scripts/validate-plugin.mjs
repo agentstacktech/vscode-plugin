@@ -58,6 +58,9 @@ const CAPABILITY_MATRIX_CANDIDATES = [
   path.join(REPO_ROOT, 'docs/MCP_CAPABILITY_MATRIX.md'),
 ];
 
+/** Live capability matrix lists deprecated MCP ids by design — skip stale-action drift scan. */
+const STALE_ACTION_SCAN_SKIP = new Set(['docs/CAPABILITY_MATRIX.md']);
+
 const REQUIRED_REPO_FILES = [
   '.cursor-plugin/marketplace.json',
   '.cursor-plugin/listing.json',
@@ -77,13 +80,17 @@ const REQUIRED_PLUGIN_FILES = [
   'hooks/scripts/pre-shell-scan.mjs',
   'hooks/scripts/post-tool-telemetry.mjs',
   'hooks/scripts/capability-refresh.mjs',
+  'hooks/scripts/pre-mcp-auth-bridge.mjs',
   'hooks/scripts/pre-mcp-cap-check.mjs',
+  'hooks/scripts/pre-mcp-semantic-anchor-hint.mjs',
+  'hooks/scripts/pre-mcp-session-handoff.mjs',
   'hooks/scripts/session-end.mjs',
   'hooks/scripts/post-tool-failure.mjs',
   'hooks/scripts/pre-nav-index-edit.mjs',
   'lib/plugin-kernel/deviceCodeClient.mjs',
   'assets/logo.svg',
   'assets/logo-dark.svg',
+  'assets/icon.png',
   'assets/logo.png',
   'assets/brand-mark.svg',
 ];
@@ -102,7 +109,7 @@ const REQUIRED_PLUGIN_DIRS = [
 
 const KEBAB_REGEX = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const SEMVER_REGEX = /^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$/;
-const TARGET_VERSION = '0.4.18';
+const TARGET_VERSION = '0.4.27';
 const PNG_MIN_BYTES = 200; // 1×1 placeholders are ~70 B; real/mock 1920×1200 are larger
 const MIN_TRIGGER_KEYWORDS = 3;
 
@@ -216,6 +223,7 @@ function checkTextSecurityAndDrift(liveActions) {
     if (relative.startsWith('hooks/fixtures/') || relative.includes('/hooks/fixtures/')) continue;
     // Drift map SoT — contains legacy action names by design
     if (relative === 'scripts/lib/stale-actions.mjs' || relative.endsWith('/scripts/lib/stale-actions.mjs')) continue;
+    if (STALE_ACTION_SCAN_SKIP.has(relative)) continue;
     const content = fs.readFileSync(filePath, 'utf8');
     for (const [oldAction, newAction] of STALE_ACTIONS) {
       if (textHasStaleAction(content, oldAction)) {
@@ -287,10 +295,12 @@ if (fs.existsSync(pluginPath)) {
     if (!logoPath) fail('plugin.json: logo is required by current Cursor plugin docs');
     else if (!fs.existsSync(path.join(PLUGIN, logoPath))) fail(`plugin.json: logo path does not exist: ${logoPath}`);
     else ok(`plugin.json: logo path exists (${logoPath})`);
-    if (logoPath && logoPath.endsWith('.png')) {
-      ok('plugin.json: logo is PNG (Cursor chip raster; SVG gradients often flatten to empty)');
+    if (logoPath === 'assets/icon.png') {
+      ok('plugin.json: logo is MCP brand icon (400×400 PNG from sync_mcp_brand_icon.py)');
+    } else if (logoPath && logoPath.endsWith('.png')) {
+      ok('plugin.json: logo is PNG');
     } else if (logoPath && !logoPath.endsWith('.svg')) {
-      warn('plugin.json: logo should be PNG (chip) or SVG (marketplace)');
+      warn('plugin.json: logo should be assets/icon.png, logo.png, or SVG fallback');
     }
     if (Array.isArray(plugin.keywords) && plugin.keywords.length >= 5) ok(`plugin.json: ${plugin.keywords.length} keywords`);
     else fail('plugin.json: at least 5 keywords recommended');
@@ -392,6 +402,12 @@ if (!fs.existsSync(shippedMcp)) {
   const mcpErr = mcpCfg ? pluginMcpOAuthError(mcpCfg) : 'invalid JSON';
   if (mcpErr) fail(`plugins/agentstack/mcp.json: ${mcpErr}`);
   else ok('plugins/agentstack/mcp.json OAuth URL-only (no Authorization placeholder)');
+  const auth = mcpCfg?.mcpServers?.agentstack?.auth;
+  if (!auth?.CLIENT_ID || auth.CLIENT_ID !== 'cursor-plugin') {
+    fail('plugins/agentstack/mcp.json: auth.CLIENT_ID must be cursor-plugin (Cursor Connect static OAuth)');
+  } else {
+    ok('plugins/agentstack/mcp.json: static auth.CLIENT_ID for Connect');
+  }
 }
 const exampleMcpPath = path.join(ROOT, 'mcp.example.json');
 if (!fs.existsSync(exampleMcpPath)) {
@@ -455,6 +471,21 @@ if (fs.existsSync(backendSkillPath)) {
 }
 if (fs.existsSync(path.join(PLUGIN, 'skills/agentstack-support-storage'))) {
   fail('skills/agentstack-support-storage/: removed in gen3 — use hosting, support, storage');
+}
+if (fs.existsSync(backendSkillPath)) {
+  const backendBody2 = fs.readFileSync(backendSkillPath, 'utf8');
+  if (!backendBody2.includes('<!-- BEGIN:AUTOGEN-PRODUCT-ARCHETYPES -->')) {
+    fail('skills/agentstack-backend/SKILL.md: missing AUTOGEN-PRODUCT-ARCHETYPES marker');
+  }
+}
+const agentsDir = path.join(PLUGIN, 'agents');
+if (fs.existsSync(agentsDir)) {
+  for (const f of fs.readdirSync(agentsDir).filter((x) => x.endsWith('.md'))) {
+    const body = fs.readFileSync(path.join(agentsDir, f), 'utf8');
+    if (body.includes('agentstack-support-storage')) {
+      fail(`agents/${f}: removed skill agentstack-support-storage`);
+    }
+  }
 }
 
 // 6c. alwaysApply rule budget (T0)
@@ -521,6 +552,11 @@ if (fs.existsSync(hooksPath)) {
   if (hooks) {
     if (!hooks.hooks || typeof hooks.hooks !== 'object') fail('hooks.json: missing "hooks" object');
     else {
+      for (const key of Object.keys(hooks)) {
+        if (key !== 'version' && key !== 'hooks') {
+          fail(`hooks.json: disallowed key "${key}" — Cursor hooks manifest allows only version + hooks`);
+        }
+      }
       for (const [event, list] of Object.entries(hooks.hooks)) {
         if (!Array.isArray(list)) { fail(`hooks.json: hooks.${event} must be an array`); continue; }
         for (const entry of list) {

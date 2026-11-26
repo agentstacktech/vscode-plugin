@@ -15,30 +15,20 @@ import {
   endDeviceLoginLock,
   updateDeviceLoginLock,
 } from '../../lib/plugin-kernel/deviceCodeClient.mjs';
-import { writeTenantCapabilitySnapshot } from '../../lib/plugin-kernel/mcpActionsCatalog.mjs';
-import { applyAgentstackMcpBearer, readPinnedTenantProjectId } from '../../lib/plugin-kernel/mcpConfig.mjs';
+import { resolveScopePreset, SCOPE_PRESETS } from '../../lib/plugin-kernel/oauthScopePresets.mjs';
+import { refreshTenantCapabilitySnapshot } from '../../lib/plugin-kernel/mcpActionsCatalog.mjs';
+import {
+  applyAgentstackMcpBearer,
+  isDeviceCodeMcpBearer,
+  readPinnedTenantProjectId,
+} from '../../lib/plugin-kernel/mcpConfig.mjs';
+import { syncPluginRuntimeMcpBearerFromUser } from '../../lib/plugin-kernel/pluginMcpRuntimeSync.mjs';
+import { withMcpJsonRmW } from '../../lib/plugin-kernel/mcpJsonRmW.mjs';
 
 const BASE_URL = process.env.AGENTSTACK_BASE_URL || 'https://agentstack.tech';
 const CLIENT_ID = 'cursor-plugin';
-const DEFAULT_SCOPES = [
-  'mcp:execute',
-  'mcp:read',
-  'projects:read', 'projects:write', 'projects:admin',
-  '8dna:read', '8dna:write',
-  'logic:write', 'logic:dry_run',
-  'rag:read', 'rag:write',
-  'storage:read', 'storage:write',
-  'agents:run',
-  'bots:run', 'bots:admin',
-  'support:read',
-  'buffs:read', 'buffs:write',
-  'apikeys:write',
-].join(' ');
-const SCOPE_PRESETS = {
-  readonly: ['mcp:execute', 'mcp:read', 'projects:read', '8dna:read', 'rag:read', 'storage:read', 'buffs:read'].join(' '),
-  builder: ['mcp:execute', 'mcp:read', 'projects:read', 'projects:write', 'projects:admin', '8dna:read', '8dna:write', 'logic:write', 'logic:dry_run', 'rag:read', 'rag:write', 'storage:read', 'storage:write', 'bots:run', 'bots:admin'].join(' '),
-  full: DEFAULT_SCOPES,
-};
+const DEFAULT_SCOPES = resolveScopePreset('full');
+const SCOPE_PRESET_KEYS = Object.keys(SCOPE_PRESETS);
 
 const CURSOR_DIR = join(homedir(), '.cursor');
 const MCP_PATH = join(CURSOR_DIR, 'mcp.json');
@@ -51,8 +41,10 @@ function parseArgs(argv) {
     else if (a.startsWith('--scopes=')) out.scopes = a.slice('--scopes='.length).replace(/^"|"$/g, '');
     else if (a.startsWith('--scope-preset=')) {
       const preset = a.slice('--scope-preset='.length);
-      if (!SCOPE_PRESETS[preset]) throw new Error(`Unknown scope preset "${preset}". Use readonly, builder, or full.`);
-      out.scopes = SCOPE_PRESETS[preset];
+      if (!SCOPE_PRESET_KEYS.includes(preset)) {
+        throw new Error(`Unknown scope preset "${preset}". Use ${SCOPE_PRESET_KEYS.join(', ')}.`);
+      }
+      out.scopes = resolveScopePreset(preset);
     } else if (a === '--headless') out.headless = true;
   }
   return out;
@@ -112,15 +104,15 @@ async function authorize(scopes, traceId) {
 }
 
 async function writeMcpJson(accessToken, token = {}) {
-  let cfg = {};
-  try { cfg = JSON.parse(await readFile(MCP_PATH, 'utf8')); } catch { /* first install */ }
-  applyAgentstackMcpBearer(cfg, {
-    accessToken,
-    baseUrl: BASE_URL,
-    projectId: (await readPinnedTenantProjectId(CURSOR_DIR)) ?? token.project_id,
+  const pin = (await readPinnedTenantProjectId(CURSOR_DIR)) ?? token.project_id;
+  await withMcpJsonRmW(CURSOR_DIR, (cfg) => {
+    applyAgentstackMcpBearer(cfg, {
+      accessToken,
+      baseUrl: BASE_URL,
+      projectId: pin,
+    });
+    return cfg;
   });
-  await mkdir(CURSOR_DIR, { recursive: true });
-  await writeFile(MCP_PATH, JSON.stringify(cfg, null, 2), 'utf8');
 }
 
 async function writeRefreshToken(refreshToken, token) {
@@ -145,13 +137,13 @@ async function clearMcpCache(accessToken, traceId) {
 }
 
 async function seedCapabilitySnapshot(accessToken) {
+  const auth = { Authorization: `Bearer ${accessToken}` };
   try {
-    const res = await fetch(`${BASE_URL}/mcp/actions`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) return;
-    await writeTenantCapabilitySnapshot(CURSOR_DIR, await res.json());
-  } catch { /* next sessionStart */ }
+    const n = await refreshTenantCapabilitySnapshot(CURSOR_DIR, BASE_URL, auth);
+    if (n > 0) return;
+  } catch (e) {
+    process.stderr.write(`[agentstack] device-code: catalog snapshot failed (${e.message})\n`);
+  }
 }
 
 async function main() {
@@ -198,9 +190,18 @@ async function main() {
       clientSecret: init.__client_secret || null,
     });
 
+    if (!isDeviceCodeMcpBearer(token.access_token)) {
+      throw new Error(
+        'Device Code returned a non-PAT or null service_caps — retry /agentstack-authorize (scope-preset=full).',
+      );
+    }
+
     await writeMcpJson(token.access_token, token);
+    const sync = await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL });
     await writeRefreshToken(token.refresh_token, token);
-    await clearMcpCache(token.access_token, traceId);
+    if (process.env.AGENTSTACK_MCP_CACHE_CLEAR === '1') {
+      await clearMcpCache(token.access_token, traceId);
+    }
     await seedCapabilitySnapshot(token.access_token);
 
     const scope = token.scope || scopes;
@@ -208,9 +209,15 @@ async function main() {
     console.log(`\n  AgentStack MCP connected.`);
     console.log(`  Scope:   ${scope}`);
     console.log(`  Trace:   ${traceId}`);
-    console.log(`  Expires: in ${expiresIn}s (long-lived PAT; session-start refreshes only if a leftover refresh file exists)`);
+    console.log(`  Expires: PAT (user_api_key) — long-lived; no OAuth refresh pair (G-A166 rotates prior plugin PAT).`);
     console.log(`  Config:  ${MCP_PATH}\n`);
-    console.log('  Next: Developer: Reload Window, click Connect on plugin MCP, then /agentstack-status.\n');
+    if (sync.updated.length) {
+      console.log(`  Plugin mcp.json kept OAuth-only (${sync.updated.length} file(s)).`);
+    }
+    console.log(
+      '  Next: Developer: Reload Window (required). ' +
+        'user-agentstack uses this PAT. plugin-agentstack-* uses Connect (G-A174 OAuth). /agentstack-status\n',
+    );
   } finally {
     await endDeviceLoginLock(CURSOR_DIR);
   }

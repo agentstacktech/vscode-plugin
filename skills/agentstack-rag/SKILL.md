@@ -11,7 +11,7 @@ Built-in retrieval-augmented generation. Ten actions cover collection management
 project's own **documentation** (markdown, ADRs, runbooks, handbooks,
 support KBs) is where RAG earns its keep. Source-code search is handled
 locally by VS Code; uploading code to a hosted RAG duplicates that work and
-exposes proprietary source needlessly. The AgentStack VS Code commands + `GET /mcp/actions` command
+exposes proprietary source needlessly. The **AgentStack: Sign in with Device Code** command
 enforces this by default.
 
 ## Actions (live catalog at `GET https://agentstack.tech/mcp/actions`, filter `rag.*`)
@@ -27,7 +27,7 @@ enforces this by default.
 |-------------------------------------------------------|-------------------------------------------------------------------|
 | "agent should remember the last few turns"            | `rag.memory_add` → `rag.memory_search` (no collection)            |
 | "ingest company docs and let agent search them"       | `rag.collection_create` → `rag.document_add` (batch) → `rag.search` |
-| "ground AI answers in our own project docs"           | AgentStack VS Code commands + `GET /mcp/actions` then `rag.search(collection='my-project-docs')` |
+| "ground AI answers in our own project docs"           | **AgentStack: Sign in with Device Code** then `rag.search(collection='my-project-docs')` |
 | "find similar tickets"                                | `rag.search` with filter by `metadata.type='ticket'`              |
 | "remove stale document"                               | `rag.document_delete` by id                                       |
 | "tenant synthesis / crisis overlay for another project" | `knowledge.policy_templates.list` then `knowledge.policy_templates.apply` (8DNA via existing prompt/config PATCH) |
@@ -83,8 +83,8 @@ enforces this by default.
 
 ## References
 
-- Live action catalog (filter `rag.*`): `GET https://agentstack.tech/mcp/actions` or run AgentStack VS Code commands + `GET /mcp/actions`.
-- Docs-index bootstrap command: AgentStack VS Code commands + `GET /mcp/actions` (see `./../../commands/agentstack-index-docs.md`).
+- Live action catalog (filter `rag.*`): `GET https://agentstack.tech/mcp/actions` or run **AgentStack: Sign in with Device Code**.
+- Docs-index bootstrap command: **AgentStack: Sign in with Device Code** (see `./companion command in this plugin`).
 
 ## Triggers
 

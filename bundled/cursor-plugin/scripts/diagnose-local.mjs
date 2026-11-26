@@ -6,6 +6,9 @@
  *   node scripts/diagnose-local.mjs
  *   node scripts/diagnose-local.mjs --fix   # strip mcpServers.agentstack.tools extras
  *   node scripts/diagnose-local.mjs --seed-snapshot  # GET /mcp/actions with current auth
+ *   node scripts/diagnose-local.mjs --quick          # layout + JWT gate only (no network)
+ *   node scripts/diagnose-local.mjs --sync-runtime   # refresh-cursor-runtime --fix (also with --fix)
+ *   node scripts/diagnose-local.mjs --audit-catalog  # GET /mcp/actions effect parity (heavy)
  */
 import fs from 'fs';
 import path from 'path';
@@ -22,19 +25,34 @@ import {
   AUTHORIZE_SLASH,
   isTenantProjectId,
   formatAgentstackStatusCard,
-  fetchAuthMeBrief,
+  profileBriefFromJwt,
   readPinnedTenantProjectId,
+  describeMcpWriteCapGap,
 } from '../plugins/agentstack/lib/plugin-kernel/mcpConfig.mjs';
+import {
+  pluginMcpRuntimeCacheError,
+  syncPluginRuntimeMcpBearerFromUser,
+  resetPluginCacheMcpToOAuthOnly,
+} from '../plugins/agentstack/lib/plugin-kernel/pluginMcpRuntimeSync.mjs';
 import {
   evaluateSingleToolSurface,
   postToolsList,
+  postToolsCallAuthGetProfile,
   postToolsCallExecuteAlias,
+  probePluginCacheToolsList,
 } from './lib/mcpSurfaceProbe.mjs';
 import {
   writeTenantCapabilitySnapshot,
   CAPABILITY_SNAPSHOT_FILENAME,
+  flattenMcpActionsCatalog,
 } from '../plugins/agentstack/lib/plugin-kernel/mcpActionsCatalog.mjs';
 import { readDeviceLoginLock } from '../plugins/agentstack/lib/plugin-kernel/deviceCodeClient.mjs';
+import { scanCatalogEffectParityMismatches } from './lib/mcpEffectParity.mjs';
+import {
+  gitAvailableOnPath,
+  gitHeadResolvable,
+  printGitEnoentRemediation,
+} from './lib/cursorGitPrereq.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN = path.join(ROOT, 'plugins', 'agentstack');
@@ -47,8 +65,14 @@ const SETTINGS = path.join(os.homedir(), '.cursor', 'settings.json');
 const BASE_URL = process.env.AGENTSTACK_BASE_URL || 'https://agentstack.tech';
 const wantFix = process.argv.includes('--fix');
 const wantSeed = process.argv.includes('--seed-snapshot');
+const wantQuick = process.argv.includes('--quick');
+const wantAuditCatalog = process.argv.includes('--audit-catalog');
+const wantSyncRuntime =
+  process.argv.includes('--sync-runtime') || wantFix;
 
 let fails = 0;
+/** @type {string[]} */
+const zeroToolsHints = [];
 function ok(msg) {
   console.log(`OK   ${msg}`);
 }
@@ -79,7 +103,7 @@ function maybeEmitDuplicateSurfaceBeacon(tools) {
     event: 'plugin_mcp_duplicate_surface',
     tool_count: tools?.length ?? 0,
     tool_names: (tools || []).map((t) => t?.name).filter(Boolean),
-    plugin_version: '0.4.18',
+    plugin_version: JSON.parse(fs.readFileSync(path.join(PLUGIN, '.cursor-plugin/plugin.json'), 'utf8')).version,
     base_url: BASE_URL,
   };
   try {
@@ -90,20 +114,17 @@ function maybeEmitDuplicateSurfaceBeacon(tools) {
   }
 }
 
-function resolveLink(p) {
-  try {
-    if (!fs.existsSync(p)) return null;
-    try {
-      return path.resolve(path.dirname(p), fs.readlinkSync(p));
-    } catch {
-      return path.resolve(p);
-    }
-  } catch {
-    return null;
-  }
-}
-
 console.log('AgentStack Cursor plugin — local diagnose\n');
+
+if (!gitAvailableOnPath()) {
+  fail('git not on PATH — Cursor Private/file marketplace fails with spawn git ENOENT');
+  console.error(printGitEnoentRemediation());
+} else {
+  ok('git on PATH (required for GitHub / file marketplace installs)');
+  const head = gitHeadResolvable(ROOT);
+  if (head) ok(`plugin repo git HEAD ${head.slice(0, 7)}`);
+  else warn('this folder is not a git checkout — use GitHub marketplace or install-local.mjs, not raw file:// copy');
+}
 
 // Layout
 if (!fs.existsSync(path.join(ROOT, '.cursor-plugin/marketplace.json'))) {
@@ -130,13 +151,25 @@ if (!fs.existsSync(repoMcp)) {
   else ok('repo plugin mcp.json is OAuth URL-only');
 }
 
-const target = resolveLink(LINK);
-if (!target) {
-  fail(`local link missing: ${LINK} — run: node scripts/install-local.mjs --force`);
+const localRoot = path.join(os.homedir(), '.cursor', 'plugins', 'local');
+let localStat = null;
+try {
+  localStat = fs.lstatSync(LINK);
+} catch {
+  localStat = null;
+}
+const localReal = localStat ? fs.realpathSync(LINK) : null;
+const relToLocal = localReal ? path.relative(path.resolve(localRoot), path.resolve(localReal)) : null;
+const outsideLocal =
+  !relToLocal || relToLocal.startsWith('..') || path.isAbsolute(relToLocal);
+if (!localStat) {
+  fail(`local plugin missing: ${LINK} — run: node scripts/install-local.mjs --force`);
+} else if (outsideLocal) {
+  fail(
+    `local plugin real path ${localReal} is outside plugins/local — Cursor will not register MCP. Re-run: node scripts/install-local.mjs --force`,
+  );
 } else {
-  const norm = (p) => path.resolve(p).replace(/\\/g, '/').toLowerCase();
-  if (norm(target) === norm(PLUGIN)) ok(`local link → plugins/agentstack`);
-  else fail(`local link points elsewhere: ${target}`);
+  ok('local plugin real path stays inside plugins/local');
 }
 
 for (const rel of [
@@ -148,14 +181,24 @@ for (const rel of [
   if (fs.existsSync(path.join(LINK, rel))) ok(`linked ${rel}`);
   else fail(`linked missing ${rel}`);
 }
-if (target) {
+if (localStat && !outsideLocal) {
   const linkedMcp = path.join(LINK, 'mcp.json');
   if (!fs.existsSync(linkedMcp)) {
     fail('linked mcp.json missing — run install-local --force');
   } else {
-    const mcpErr = pluginMcpOAuthError(JSON.parse(fs.readFileSync(linkedMcp, 'utf8')));
-    if (mcpErr) fail(`linked mcp.json: ${mcpErr}`);
-    else ok('linked plugin mcp.json is OAuth URL-only');
+    const parsed = JSON.parse(fs.readFileSync(linkedMcp, 'utf8'));
+    const mcpErr = pluginMcpOAuthError(parsed);
+    if (!mcpErr) {
+      const hasAuth = parsed?.mcpServers?.agentstack?.auth?.CLIENT_ID === 'cursor-plugin';
+      ok(
+        hasAuth
+          ? 'linked plugin mcp.json OAuth + static CLIENT_ID (Connect)'
+          : 'linked plugin mcp.json is OAuth URL-only — run refresh-cursor-runtime --fix',
+      );
+    }
+    else if (mcpErr.startsWith('do not ship Authorization')) {
+      ok('local runtime mcp.json bearer-mirrored (git SoT stays OAuth URL-only)');
+    } else fail(`linked mcp.json: ${mcpErr}`);
   }
 }
 
@@ -171,16 +214,72 @@ if (fs.existsSync(cacheRoot)) {
       else if (entry.name === 'mcp.json') cachedMcp.push(full);
     }
   }
+  let userCfgForCacheProbe = null;
+  if (fs.existsSync(MCP)) {
+    try {
+      userCfgForCacheProbe = JSON.parse(fs.readFileSync(MCP, 'utf8'));
+    } catch {
+      /* probe later with user mcp section */
+    }
+  }
+  const userGate = userCfgForCacheProbe ? describeAgentstackAuthGate(userCfgForCacheProbe) : null;
   if (cachedMcp.length) {
     let bad = 0;
+    let oauthOnlyInCache = 0;
     for (const p of cachedMcp) {
-      const mcpErr = pluginMcpOAuthError(JSON.parse(fs.readFileSync(p, 'utf8')));
+      const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const hasBearer = Boolean(parsed?.mcpServers?.agentstack?.headers?.Authorization);
+      if (!hasBearer) oauthOnlyInCache += 1;
+      const mcpErr = hasBearer
+        ? pluginMcpRuntimeCacheError(parsed)
+        : pluginMcpOAuthError(parsed);
+      if (hasBearer && mcpErr && userGate?.kind === 'null_caps') {
+        fail(`${p}: ${mcpErr} (stale mirror of session JWT — run diagnose --fix)`);
+        bad += 1;
+        continue;
+      }
       if (mcpErr) {
         fail(`${p}: ${mcpErr}`);
         bad += 1;
       }
     }
-    if (!bad) ok(`cached plugin mcp.json (${cachedMcp.length}) OAuth-safe`);
+    if (!bad) ok(`cached plugin mcp.json (${cachedMcp.length}) shape OK`);
+    if (!bad && oauthOnlyInCache > 0) {
+      ok('cached plugin mcp.json OAuth URL-only (Connect)');
+    } else if (!bad && oauthOnlyInCache === 0) {
+      ok('cached plugin mcp.json has no OAuth-only copy (static headers elsewhere)');
+    }
+    if (oauthOnlyInCache > 0 && userGate?.kind !== 'ok') {
+      zeroToolsHints.push(
+        'plugin-agentstack-* stays at 0 tools until Connect (G-A174). ' +
+          'Device Code and X-API-Key sign user-agentstack in ~/.cursor/mcp.json, not the plugin file.',
+      );
+    }
+    if (!wantQuick && cachedMcp.length) {
+      for (const p of cachedMcp) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const probe = await probePluginCacheToolsList(parsed, { fallbackBaseUrl: BASE_URL });
+        const tag = path.basename(path.dirname(p));
+        if (probe.cursorLikelyZeroTools) {
+          fail(`plugin cache tools/list @ ${tag}: ${probe.cursorReason}`);
+          if (!zeroToolsHints.includes(probe.cursorReason)) zeroToolsHints.push(probe.cursorReason);
+        } else if (probe.surface.ok) {
+          ok(
+            probe.signed
+              ? `plugin cache tools/list @ ${tag}: 1 tool`
+              : `plugin cache tools/list @ ${tag}: 1 tool (OAuth URL-only; Connect signs the plugin)`,
+          );
+        } else {
+          warn(`plugin cache tools/list @ ${tag}: ${probe.surface.reason}`);
+        }
+      }
+    }
+    if (wantFix) {
+      const sync = await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL, force: true });
+      if (sync.updated.length) {
+        ok(`plugin mcp.json reset to OAuth URL-only (${sync.updated.length}) — Connect (G-A174), then Reload Window`);
+      }
+    }
   } else {
     warn('no mcp.json in marketplace plugin cache yet (Reload Window after install)');
   }
@@ -205,15 +304,60 @@ if (!fs.existsSync(MCP)) {
   fail('~/.cursor/mcp.json missing — run /agentstack-authorize');
 } else {
   let cfg = JSON.parse(fs.readFileSync(MCP, 'utf8'));
+  const serverKeys = Object.keys(cfg.mcpServers || {});
+  const agentstackKeys = serverKeys.filter((k) => /^agentstack/i.test(k));
+  if (agentstackKeys.length > 1) {
+    const bearerOk = agentstackKeys.filter((k) => {
+      const h = cfg.mcpServers[k]?.headers || {};
+      const auth = String(h.Authorization || '');
+      return auth.startsWith('Bearer ') && !auth.includes('${') && !/placeholder/i.test(auth);
+    });
+    if (bearerOk.length !== 1) {
+      fail(
+        `multiple agentstack MCP servers (${agentstackKeys.join(', ')}) — ` +
+          'keep exactly one with a real Device Code Bearer (mcpServers.agentstack); ' +
+          'remove agentstack-dev or duplicate entries, then Reload Window',
+      );
+    } else {
+      warn(
+        `multiple agentstack* keys (${agentstackKeys.join(', ')}) — only ${bearerOk[0]} has Bearer; ` +
+          'consider removing dev-only servers to avoid Cursor shadowing',
+      );
+    }
+  }
   const entry = cfg.mcpServers?.agentstack;
   if (!entry) fail('mcpServers.agentstack missing');
   else {
     if (wantFix) {
       const { cfg: next, changed } = normalizeAgentstackMcpConfig(cfg, { baseUrl: BASE_URL });
-      if (changed) {
-        fs.writeFileSync(MCP, JSON.stringify(next, null, 2), 'utf8');
+      let pruned = next;
+      let prunedDup = false;
+      const dupKeys = Object.keys(pruned.mcpServers || {}).filter((k) => /^agentstack/i.test(k));
+      if (dupKeys.length > 1) {
+        const bearerOk = dupKeys.filter((k) => {
+          const h = pruned.mcpServers[k]?.headers || {};
+          const auth = String(h.Authorization || '');
+          return (
+            auth.startsWith('Bearer ') && !auth.includes('${') && !/placeholder/i.test(auth)
+          );
+        });
+        const keep =
+          bearerOk.length === 1
+            ? bearerOk[0]
+            : dupKeys.includes('agentstack')
+              ? 'agentstack'
+              : dupKeys[0];
+        for (const k of dupKeys) {
+          if (k === keep) continue;
+          delete pruned.mcpServers[k];
+          prunedDup = true;
+        }
+        warn(`--fix pruned duplicate agentstack* keys; kept mcpServers.${keep}`);
+      }
+      if (changed || prunedDup) {
+        fs.writeFileSync(MCP, JSON.stringify(pruned, null, 2), 'utf8');
         ok('wrote lean mcpServers.agentstack (--fix)');
-        cfg = next;
+        cfg = pruned;
       } else {
         ok('mcp already lean (--fix no-op)');
       }
@@ -230,8 +374,12 @@ if (!fs.existsSync(MCP)) {
     if (gate.kind === 'unsigned') fail(`no Bearer and no X-API-Key — run ${AUTHORIZE_SLASH}`);
     else if (gate.kind === 'placeholder') {
       fail('user mcp.json Authorization is a placeholder — run /agentstack-authorize');
-    } else if (auth?.Authorization) ok('auth=Bearer (Device Code path)');
-    else ok(`auth=X-API-Key (legacy/CI path; prefer ${AUTHORIZE_SLASH} for Device Code)`);
+    }     else if (gate.authMode === 'api_key' && auth?.['X-API-Key']) {
+      ok('auth=X-API-Key (integration / admin key — hooks & mcp-execute; plugin MCP → Connect)');
+      if (gate.additionalContext) warn(gate.additionalContext);
+    } else if (auth?.Authorization && gate.kind === 'ok') ok('auth=Bearer (integration PAT)');
+    else if (auth?.Authorization) fail(`auth=Bearer but gate=${gate.kind} — run ${AUTHORIZE_SLASH} or X-API-Key`);
+    else ok(`auth=X-API-Key — run ${AUTHORIZE_SLASH} if you need Device Code instead`);
     const claims = describeAgentstackMcpAuth(cfg);
     if (claims.jwtType) {
       ok(
@@ -241,7 +389,17 @@ if (!fs.existsSync(MCP)) {
     }
     const pin = await readPinnedTenantProjectId(path.dirname(MCP));
     const profile =
-      auth && gate.kind === 'ok' ? await fetchAuthMeBrief(auth, { baseUrl: BASE_URL }) : null;
+      auth && gate.kind === 'ok' ? profileBriefFromJwt(auth) : null;
+    const dualSurface =
+      gate.kind === 'ok' &&
+      claims.jwtType === 'user_api_key';
+    if (dualSurface) {
+      warn(
+        'DUAL_SURFACE: ~/.cursor/mcp.json Bearer is OK for user-agentstack / mcp-execute, ' +
+          'but plugin-agentstack-* stays unsigned until Connect (G-A174). ' +
+          'Agents should use mcp-execute.mjs or you Connect on plugin MCP + Reload Window.',
+      );
+    }
     console.log(
       formatAgentstackStatusCard({
         gateKind: gate.kind,
@@ -249,12 +407,29 @@ if (!fs.existsSync(MCP)) {
         auth: claims,
         pin,
         profile,
+        transportRecommended: dualSurface ? 'connect' : gate.kind === 'ok' ? 'ok' : undefined,
+        namespaceHint: dualSurface
+          ? 'DUAL_SURFACE: Connect plugin MCP for CallDynamicTool plugin-agentstack-*'
+          : undefined,
       }),
     );
-    if (gate.kind === 'null_caps' && /agentstack\.tech/i.test(String(cur.url || ''))) {
+    if (gate.kind === 'null_caps') {
+      if (wantFix) {
+        const cleared = await resetPluginCacheMcpToOAuthOnly({ baseUrl: BASE_URL });
+        if (cleared.length) {
+          ok(`cleared invalid Bearer from plugin cache (${cleared.length}) — use Connect or ${AUTHORIZE_SLASH}`);
+        }
+        // Do not re-mirror user Bearer here — invalid PAT would repopulate cache (0-tools trap).
+      }
       fail(
-        'Bearer JWT has service_caps=null — prod MCP rejects unrestricted tenant keys ' +
-          `(service_caps_required_in_prod). Run ${AUTHORIZE_SLASH} (Device Code), or deploy shared+core G-A169/170.`,
+        'Invalid MCP Bearer (user_token or service_caps=null) — plugin cache may show 0 tools. ' +
+          `Run ${AUTHORIZE_SLASH} (Device Code PAT only), then refresh-cursor-runtime.mjs --fix and Reload Window. ` +
+          'Do not paste profile API keys or use switch-project session JWT.',
+      );
+    }
+    if (gate.kind === 'unsigned') {
+      warn(
+        'Plugin MCP (plugin-agentstack-*) shows 0 tools until Connect (G-A174). Device Code and X-API-Key sign user-agentstack only.',
       );
     }
     if (String(claims.projectHeader || '') === '1') {
@@ -263,7 +438,7 @@ if (!fs.existsSync(MCP)) {
           '(AGENTSTACK_PROJECT_ID or mcp.json) e.g. 1444.',
       );
     }
-    if (auth) {
+    if (auth && !wantQuick) {
       try {
         const tools = await postToolsList(BASE_URL, auth);
         const verdict = evaluateSingleToolSurface(tools);
@@ -276,10 +451,59 @@ if (!fs.existsSync(MCP)) {
         warn(`tools/list probe failed: ${e.message}`);
       }
       try {
-        await postToolsCallExecuteAlias(BASE_URL, auth);
-        ok('tools/call transport (system.ping) OK — not a catalog check');
+        await postToolsCallAuthGetProfile(BASE_URL, auth);
+        ok('tools/call auth.get_profile — MCP operator session OK');
+        const capGap = describeMcpWriteCapGap(cfg);
+        if (capGap.missing && capGap.reason) {
+          warn(capGap.reason);
+        }
       } catch (e) {
-        fail(`tools/call execute failed: ${e.message}`);
+        fail(`MCP session probe failed (auth.get_profile): ${e.message}`);
+      }
+      const bridgeScript = path.join(ROOT, 'scripts', 'mcp-execute.mjs');
+      if (fs.existsSync(bridgeScript)) {
+        const bridge = spawnSync(
+          process.execPath,
+          [bridgeScript, 'auth.get_profile'],
+          { cwd: ROOT, encoding: 'utf8', timeout: 45_000 },
+        );
+        if ((bridge.status ?? 1) === 0) {
+          ok('mcp-execute auth.get_profile — Bearer HTTP bridge OK');
+        } else {
+          warn(
+            `mcp-execute bridge failed (exit ${bridge.status}) — ${(bridge.stderr || bridge.stdout || '').trim().slice(0, 200)}`,
+          );
+        }
+      } else {
+        warn('scripts/mcp-execute.mjs missing — skip Bearer bridge probe');
+      }
+      try {
+        await postToolsCallExecuteAlias(BASE_URL, auth);
+        ok('tools/call transport (discovery.list alias) OK — not a session check');
+      } catch (e) {
+        warn(`tools/call alias probe: ${e.message}`);
+      }
+      if (wantAuditCatalog) {
+        try {
+          const catalogRes = await fetch(`${BASE_URL}/mcp/actions`, { headers: auth });
+          if (!catalogRes.ok) {
+            warn(`GET /mcp/actions HTTP ${catalogRes.status} — skip effect parity`);
+          } else {
+            const catalog = await catalogRes.json();
+            const actions = flattenMcpActionsCatalog(catalog);
+            const mismatches = scanCatalogEffectParityMismatches(actions);
+            if (!mismatches.length) {
+              ok(`catalog effect parity OK (${actions.length} actions)`);
+            } else {
+              for (const row of mismatches) {
+                warn(`effect parity: ${row.action} — ${row.issue}`);
+              }
+              fail('catalog effect.kind mismatches read_only_hint / preflight read set');
+            }
+          }
+        } catch (e) {
+          warn(`catalog effect parity probe failed: ${e.message}`);
+        }
       }
     }
   }
@@ -319,29 +543,49 @@ if (wantSeed) {
   }
 }
 
-// offline gates
-const smoke = spawnSync(process.execPath, ['scripts/smoke-local.mjs'], {
-  cwd: ROOT,
-  encoding: 'utf8',
-});
-if ((smoke.status ?? 1) !== 0) {
-  fail('smoke-local failed');
-  process.stderr.write(smoke.stderr || smoke.stdout || '');
-} else {
-  ok('smoke-local passed');
+if (!wantQuick) {
+  const smoke = spawnSync(process.execPath, ['scripts/smoke-local.mjs'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  });
+  if ((smoke.status ?? 1) !== 0) {
+    fail('smoke-local failed');
+    process.stderr.write(smoke.stderr || smoke.stdout || '');
+  } else {
+    ok('smoke-local passed');
+  }
 }
 
-// Stale marketplace cache can keep $schema from 0.4.14 even when local link is clean.
-const runtimeScan = spawnSync(process.execPath, ['scripts/refresh-cursor-runtime.mjs'], {
+const runtimeArgs = wantSyncRuntime
+  ? ['scripts/refresh-cursor-runtime.mjs', '--fix']
+  : ['scripts/refresh-cursor-runtime.mjs'];
+const runtimeScan = spawnSync(process.execPath, runtimeArgs, {
   cwd: ROOT,
   encoding: 'utf8',
 });
 process.stdout.write(runtimeScan.stdout || '');
 process.stderr.write(runtimeScan.stderr || '');
 if ((runtimeScan.status ?? 1) !== 0) {
-  fail('stale Cursor runtime cache has $schema — run: node scripts/refresh-cursor-runtime.mjs --fix');
+  fail(
+    wantSyncRuntime
+      ? 'Cursor runtime cache drift — run: node scripts/refresh-cursor-runtime.mjs --fix (or --purge then Reload Window)'
+      : 'Cursor runtime cache check failed — run diagnose with --sync-runtime or --fix',
+  );
+} else if (wantSyncRuntime) {
+  ok('Cursor runtime cache synced (manifests + package mirror)');
 } else {
-  ok('Cursor runtime cache: no $schema in agentstack manifests');
+  ok('Cursor runtime cache check (read-only; use --sync-runtime to apply --fix)');
+}
+
+if (zeroToolsHints.length) {
+  console.log('\n--- plugin MCP: 0 tools (root cause) ---');
+  for (const line of zeroToolsHints) {
+    console.log(`RCA  ${line}`);
+  }
+  console.log('RCA  user-agentstack / mcp-execute can work while plugin-agentstack-* shows 0 until Connect (OAuth).');
+  console.log(
+    'RCA  Plan: AgentStack monorepo docs/plans/CURSOR_PLUGIN_ZERO_TOOLS_DECOMPOSITION_2026-10-25.md § Phase 0',
+  );
 }
 
 console.log(`\nsummary: failed=${fails}`);

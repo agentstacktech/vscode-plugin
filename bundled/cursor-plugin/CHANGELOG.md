@@ -2,6 +2,87 @@
 
 All notable changes to the AgentStack Cursor plugin are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.27] - 2026-11-11
+
+### Changed
+
+- **Cursor Connect:** plugin `mcp.json` ships static `auth.CLIENT_ID=cursor-plugin` (fixes IDE `no_auth_link` when OAuth DCR is silent); `install-local.mjs` seeds git HEAD in the local tree copy (Private marketplace / `spawn git ENOENT`).
+- **Work Graph / MCP execute:** tools/list description ratchet; `work_next_hydrate_failed` guidance parity; Flow Spine batch timings documented in execute tool copy.
+- **Commerce discovery:** tenant IAP ladder pins facade `actions` order for shop checkout probes.
+- **Marketplace / plugin.json** at **0.4.27** (align with Core 0.4.27 — Order Manager + Flow Spine).
+
+## [0.4.26] - 2026-11-04
+
+### Added
+
+- **AgentGit ops copy:** hosting git `push dev` → preview → explicit `hosting.site.build target=prod`; `platform_shell_seed` before first journal push; backend-only deploy default on substrate.
+- **AgentBus:** `agentstack_bot_message_bus` playbook + hosting/git disambiguation in fleet prompts.
+
+### Changed
+
+- **Marketplace / plugin.json** at **0.4.26** (align with Core; MCP describe payloads for hosting build/git ladders).
+
+## [0.4.24] - 2026-10-23
+
+### Added
+
+- **MCP execute bridge:** `scripts/mcp-execute.mjs` + kernel HTTP helpers for Device Code when plugin MCP is unsigned.
+- **Batch semantic anchor:** pre-MCP hooks (`pre-mcp-semantic-anchor-hint`, `batchSemanticAnchor`) for safer multi-step executes.
+- **StackScript:** `agentstack-stackscript` command + skill; commerce/knowledge skill refresh from live catalog.
+
+### Changed
+
+- **Work Graph SKILL:** `discovery.describe` self-desc table (`loop_compact`, `slice_compact`, `ops_compact`) and perf hints for post-core-deploy.
+- **MCP hooks:** auth bridge, post-tool-failure recovery, capability refresh; catalog matrix regen from live `GET /mcp/actions`.
+- **Marketplace / plugin.json** at **0.4.24** (align with Core substrate; server must ship matching describe payloads).
+
+### Fixed
+
+- **Local install:** Cursor drops a junction to the git tree (`symlink target is outside plugins/local`), so the plugin never loaded and its MCP server was not registered. `install-local.mjs` now copies the repo under `plugins/local/.agentstack-tree` and junctions `agentstack` inside that folder.
+- **Cursor auth split:** plugin `mcp.json` stays OAuth URL-only (Connect, G-A174). Device Code PAT and `X-API-Key` stay in `~/.cursor/mcp.json` for user-agentstack and hooks. Copying that Bearer into the plugin file made Cursor run OAuth and a static header together, so tools/list hung and the tool list dropped to 0. GPT OAuth and API-key templates are unchanged.
+- **Prose leaks:** plugin bundle docs avoid monorepo-only paths (`audit-plugin-prose-leaks`).
+- **LOCAL_INSTALL / MCP_QUICKSTART:** empty cache + Connect (G-A174) troubleshooting.
+
+## [0.4.23] - 2026-10-16
+
+### Changed
+
+- **Plugin version** aligned to Core **0.4.23** (Work Graph execution loop: REST/MCP plan slice parity, compact MCP wire, `mcp_work_loop_v1` spine).
+- **Work Graph MCP instructions:** `agentstack_work_graph` / `agentstack-agents-ai` SKILL — follow `packet.next_action`; compact `plan_get` / slim `discovery.describe` defaults on the wire.
+
+## [0.4.22] - 2026-10-08
+
+### Added
+
+- **Work Graph closed-loop ladder:** `agentstack-agents-ai` SKILL documents `agents.work_next` → claim → execute without `discovery.search` on the hot path; `discovery.search` remains fallback when `packet.next_action` is absent.
+- **Codegen recovery dispatch:** frontend `WORK_GRAPH_RECOVERY_DISPATCH_ACTIONS` generated from instruction index SoT (`when_blocked` + closed-loop ladder).
+
+### Changed
+
+- **Marketplace vitrine:** `displayName` is `AgentStack` (not the long Work Graph subtitle). `logo` is `assets/icon.png` (400×400 MCP brand mark from `shared/seo/assets/mcp_icon.png` via monorepo `scripts/sync_mcp_brand_icon.py`); `assets/logo.png` remains the 64×64 chip derivative for local cache refresh.
+- **Plugin version** aligned to Core `0.4.22` (Work Graph instruction plane + MCP `discovery.search_actions` alias).
+
+### Fixed
+
+- **Prose leak gate:** SKILL examples use MCP action names only — no internal repo script paths in publish bundle.
+- **agents-ai SKILL:** closed-loop dev gate text passes `audit-plugin-prose-leaks` (no monorepo path literals); `agents.run` recovery rows in when_blocked table.
+- **Runtime refresh:** `refresh-cursor-runtime.mjs --fix` mirrors full package when skill count/hooks drift; syncs marketplace.json version; `hooks.json` ships only `version` + `hooks` (no `_comment_layout`).
+- **Diagnose / install-local:** auto-run `refresh --fix` so marketplace cache cannot stay on 0.4.15 while local link is 0.4.22.
+
+## [0.4.21] - 2026-10-03
+
+### Added
+
+- **Inverse orchestration SKILL example:** bounded MCP steps with stable `workflow_run_id` in `agentstack-agents-ai`.
+
+### Changed
+
+- **Plan graph routing:** MCP prompt `agentstack_plan_graph` + `UF_PLAN_GRAPH_ROUTINE` — no internal ops runbook prose in publish bundle.
+
+### Fixed
+
+- **Prose leak gate:** removed forbidden ops doc path from SKILL (audit-plugin-prose-leaks).
+
 ## [0.4.18] - 2026-08-17
 
 ### Added

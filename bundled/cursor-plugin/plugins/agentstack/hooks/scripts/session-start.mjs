@@ -8,7 +8,10 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { refreshTenantCapabilitySnapshotIfStale } from '../../lib/plugin-kernel/mcpActionsCatalog.mjs';
+import {
+  refreshTenantCapabilitySnapshotIfStale,
+  tenantCapabilitySnapshotFresh,
+} from '../../lib/plugin-kernel/mcpActionsCatalog.mjs';
 import {
   applyAgentstackMcpBearer,
   agentstackAuthHeaders,
@@ -19,9 +22,15 @@ import {
   shouldAutoDeviceLogin,
   readPinnedTenantProjectId,
   formatAgentstackStatusCard,
-  fetchAuthMeBrief,
+  profileBriefFromJwt,
+  switchProjectViaRest,
   AUTHORIZE_SLASH,
 } from '../../lib/plugin-kernel/mcpConfig.mjs';
+import {
+  pluginCacheBearerDrifted,
+  syncPluginRuntimeMcpBearerFromUser,
+} from '../../lib/plugin-kernel/pluginMcpRuntimeSync.mjs';
+import { withMcpJsonRmW } from '../../lib/plugin-kernel/mcpJsonRmW.mjs';
 import {
   loadConfidentialClient,
   spawnDetachedDeviceCode,
@@ -57,14 +66,14 @@ async function readMcp() {
 }
 
 async function writeMcpFile(cfg) {
-  await mkdir(CURSOR_DIR, { recursive: true });
-  await writeFile(MCP_PATH, JSON.stringify(cfg, null, 2), 'utf8');
+  await withMcpJsonRmW(CURSOR_DIR, () => cfg);
 }
 
 async function writeMcp(cfg, accessToken) {
   const pinned = await readPinnedTenantProjectId(CURSOR_DIR);
   applyAgentstackMcpBearer(cfg, { accessToken, baseUrl: BASE_URL, projectId: pinned });
   await writeMcpFile(cfg);
+  await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL }).catch(() => null);
 }
 
 function parseRefreshFile(raw) {
@@ -116,11 +125,6 @@ async function refresh(refreshToken, traceId) {
 
 async function maybeRefreshCapabilitySnapshot(authHeaders) {
   try {
-    const summaryRes = await fetch(`${BASE_URL}/mcp/actions/summary`);
-    if (summaryRes.ok) {
-      const summary = await summaryRes.json().catch(() => ({}));
-      log(`catalog summary: ${summary.total_actions ?? '?'} actions`);
-    }
     const result = await refreshTenantCapabilitySnapshotIfStale(
       CURSOR_DIR,
       BASE_URL,
@@ -145,10 +149,31 @@ async function maybeRotateBearer(cfg) {
 
   const token = bearer.slice('Bearer '.length).trim();
   const payload = decodeJwtPayload(token);
-  if (!payload || typeof payload.exp !== 'number') return null;
+  if (!payload) return null;
+
+  const jwtType = payload.type || null;
+  // Device Code PAT (user_api_key): long-lived integration key — no OAuth refresh pair.
+  if (jwtType === 'user_api_key') return null;
+
+  if (jwtType === 'user_token') {
+    log(`Session user_token in mcp.json — run ${AUTHORIZE_SLASH} (Device Code PAT).`);
+    return (
+      `AgentStack mcp.json has browser session JWT (user_token), not integration PAT. Run ${AUTHORIZE_SLASH}.`
+    );
+  }
+
+  if (typeof payload.exp !== 'number') return null;
 
   const secondsLeft = payload.exp - Math.floor(Date.now() / 1000);
   if (secondsLeft > REFRESH_BUFFER_SECONDS) return null;
+
+  // Plugin Connect (oauth_access_token): Cursor refreshes via /mcp/.well-known/oauth-token.
+  if (jwtType === 'oauth_access_token') {
+    return (
+      'AgentStack plugin MCP Bearer is near expiry. Click Connect on the plugin AgentStack MCP ' +
+      '(G-A174) or Reload Window — Device Code refresh file does not apply to Connect tokens.'
+    );
+  }
 
   let refreshToken = null;
   try {
@@ -167,6 +192,7 @@ async function maybeRotateBearer(cfg) {
     const data = await refresh(refreshToken, traceId);
     await writeMcp(cfg, data.access_token);
     await writeRefreshFile(data.refresh_token ? data : { ...data, refresh_token: refreshToken });
+    await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL }).catch(() => null);
     log(`Bearer refreshed, expires in ${data.expires_in || '?'}s. trace=${traceId}`);
     return null;
   } catch (e) {
@@ -196,7 +222,7 @@ async function maybeAutoDeviceLogin(gateKind) {
     'Opened AgentStack Activate in the browser (auto Device Code). Approve it, then ' +
     'Developer: Reload Window. Plugin MCP should appear — click Connect (G-A174), or use user-agentstack from ~/.cursor/mcp.json. ' +
     `If no tab opened, run ${AUTHORIZE_SLASH}. Free 1/1 keys: revoke an extra PAT at ` +
-    'https://agentstack.tech/me/keys first. Set AGENTSTACK_DISABLE_AUTO_LOGIN=1 to skip auto-login.'
+    'https://agentstack.tech/user/profile?tab=api first. Set AGENTSTACK_DISABLE_AUTO_LOGIN=1 to skip auto-login.'
   );
 }
 
@@ -212,32 +238,115 @@ async function main() {
     if (changed) {
       await writeMcpFile(cfg);
       log('mcp.json agentstack entry normalized (lean streamable-http)');
+      await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL }).catch(() => null);
     }
   }
 
   const gate = describeAgentstackAuthGate(cfg);
   const extras = [];
-  const authHeaders = agentstackAuthHeaders(cfg);
-  let profile = null;
-  if (authHeaders && gate.kind === 'ok') {
-    profile = await fetchAuthMeBrief(authHeaders, { baseUrl: BASE_URL });
+  let authHeaders = agentstackAuthHeaders(cfg);
+
+  const autoMsg = await maybeAutoDeviceLogin(gate.kind);
+  if (autoMsg) extras.push(autoMsg);
+  else if (gate.kind === 'ok' && authHeaders) {
+    const rotateMsg = await maybeRotateBearer(cfg);
+    if (rotateMsg) extras.push(rotateMsg);
+    cfg = await readMcp();
+    authHeaders = agentstackAuthHeaders(cfg);
+  } else if (gate.kind === 'unsigned' && FROM_HOOK) {
+    extras.push(
+      'AgentStack hooks: no Bearer in ~/.cursor/mcp.json. If plugin MCP Connect is signed in, ' +
+      'that is normal — use agentstack.execute on the plugin server. For hooks/catalog snapshot ' +
+      `via user-agentstack, run ${AUTHORIZE_SLASH} once.`,
+    );
   }
-  extras.push(
+
+  const gateFinal = describeAgentstackAuthGate(cfg);
+  if (gateFinal.kind === 'null_caps' || gateFinal.kind === 'placeholder') {
+    try {
+      const { resetPluginCacheMcpToOAuthOnly } = await import(
+        '../../lib/plugin-kernel/pluginMcpRuntimeSync.mjs'
+      );
+      const cleared = await resetPluginCacheMcpToOAuthOnly({ baseUrl: BASE_URL });
+      if (cleared.length) {
+        log(`cleared invalid Bearer from plugin cache (${cleared.length})`);
+        extras.push(
+          'AgentStack: plugin cache reset to OAuth-only (invalid session JWT in mcp.json). ' +
+            `Run ${AUTHORIZE_SLASH} or Connect (G-A174), then Reload Window.`,
+        );
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+  // Plugin server stays OAuth URL-only. A copied Bearer fights Connect and drops tools.
+  try {
+    const drifted = await pluginCacheBearerDrifted(cfg, { baseUrl: BASE_URL });
+    const sync = drifted
+      ? await syncPluginRuntimeMcpBearerFromUser({ baseUrl: BASE_URL })
+      : { updated: [] };
+    if (sync.updated?.length) {
+      log(`plugin mcp.json reset to OAuth URL-only (${sync.updated.length})`);
+      extras.push(
+        'AgentStack: plugin MCP is OAuth-only. Click Connect on plugin-agentstack-*. ' +
+          'Device Code and X-API-Key stay in ~/.cursor/mcp.json for user-agentstack.',
+      );
+    }
+  } catch {
+    /* best effort */
+  }
+
+  if (authHeaders && gateFinal.kind === 'ok') {
+    const snapFresh = await tenantCapabilitySnapshotFresh(CURSOR_DIR, {
+      maxAgeMs: SNAPSHOT_MAX_AGE_MS,
+    });
+    if (!snapFresh) {
+      await maybeRefreshCapabilitySnapshot(authHeaders);
+    } else {
+      log('capability snapshot fresh — skip catalog fetch');
+    }
+    if (pin && cfg) {
+      authHeaders = agentstackAuthHeaders(cfg);
+      const bearer = authHeaders?.Authorization?.startsWith('Bearer ')
+        ? authHeaders.Authorization.slice('Bearer '.length).trim()
+        : '';
+      const payload = bearer ? decodeJwtPayload(bearer) : null;
+      const jwtPid =
+        payload?.project_id != null ? Number(payload.project_id) : null;
+      if (jwtPid != null && Number(pin) !== jwtPid) {
+        log(`pin ${pin} differs from credential project ${jwtPid} — not rewriting the token`);
+        extras.push(
+          `AgentStack credential is project ${jwtPid}. Pin file says ${pin}. ` +
+            'The token is left on its own project. Pass context.project_id when a call must use another workspace.',
+        );
+      }
+    }
+  }
+
+  authHeaders = agentstackAuthHeaders(cfg);
+  const profile =
+    authHeaders && gateFinal.kind === 'ok' ? profileBriefFromJwt(authHeaders) : null;
+  extras.unshift(
     formatAgentstackStatusCard({
-      gateKind: gate.kind,
-      additionalContext: gate.additionalContext,
+      gateKind: gateFinal.kind,
+      additionalContext: gateFinal.additionalContext,
       auth: describeAgentstackMcpAuth(cfg),
       pin,
       profile,
+      transportRecommended:
+        gateFinal.authMode === 'api_key'
+          ? 'api_key'
+          : gateFinal.authMode === 'bearer_pat'
+            ? 'device_code'
+            : undefined,
     }),
   );
-  const autoMsg = await maybeAutoDeviceLogin(gate.kind);
-  if (autoMsg) extras.push(autoMsg);
 
-  if (authHeaders) {
-    await maybeRefreshCapabilitySnapshot(authHeaders);
-    const rotateMsg = await maybeRotateBearer(cfg);
-    if (rotateMsg) extras.push(rotateMsg);
+  if (!pin) {
+    extras.push(
+      'AgentStack tenant scope unset: set context.project_id (MCP batch options) after projects.get_projects. ' +
+        'Prompt: GET /mcp/prompts/get?name=agentstack_session_setup · Command: /agentstack-product-flow',
+    );
   }
 
   emitSessionStart(extras);

@@ -12,19 +12,26 @@ One authentication surface, one role model, one permission check — delivered v
 | User says                                              | MCP action                                                         |
 |--------------------------------------------------------|--------------------------------------------------------------------|
 | "authorize Cursor plugin / Device Code / no API key"   | Click **Connect** on plugin MCP (G-A174) or `/agentstack-authorize` — not `auth.login` |
+| "ChatGPT / mobile MCP Connect in browser"              | Human: `GET /mcp/connect` (`connect_help_uri` in OAuth metadata) → login → `POST /api/auth/mcp-oauth-bridge` + authorize hop — not raw `location.replace(chatgpt.com)` |
 | "Cursor mcp_auth / Connect MCP"                        | User clicks Connect in the plugin panel. Do not call native `mcp_auth` from the agent. |
 | "let user sign in with email + password"               | `auth.login` (email, password) — returns token                     |
 | "register new user"                                    | `auth.register`                                                    |
 | "invite / set-password link for a created user"        | `auth.password_setup.mint` (one-time `/set-password?token=`)       |
-| "who is the current user"                              | `auth.get_profile`                                                 |
+| "who is the current user" / `auth.me` / `/api/auth/me` | `auth.get_profile` (aliases: `auth.me`, `auth.status`, `auth.whoami`) |
 | "update display name / avatar"                         | `auth.update_profile`                                              |
 | "make user admin of this project"                      | `projects.update_user_role` with `role=admin`                      |
 | "list admins / members"                                | `projects.get_users` (filter by `role`)                            |
 | "can user X do action Y in project Z"                  | `rbac.check_permission`                                            |
 | "assign a global role"                                 | `rbac.assign_role`                                                 |
 | "remove user from project"                             | `projects.remove_user`                                             |
+| "confirm email / activation link / email_unconfirmed"    | Mail Hub templates `email_confirmation` + `messaging.get_auth_email_readiness` |
+| "password reset email / forgot password"               | Template `password_reset` via `shared.auth.transactional_email` (auto on `auth` flows) |
+| "send email as platform admin (Resend/SMTP)"           | `messaging.send_email` or `messaging.send_test_email` (ecosystem owner MCP) |
+| "sign-in code / email OTP / bot link code"             | `auth.email_otp.send` + `auth.email_otp.login` (web/MCP) · Mail Hub template `email_otp` · MFA + bot `/login` email mode |
 
 Field-level access (hide email, expose only to admins) → use `agentstack-data` skill (FAP `data_access.*`).
+
+**Transactional email (tenant users):** registration confirm and password reset use ecosystem Mail Hub templates — not `notifications.send_push`. Ops: `messaging.ensure_auth_templates` → `messaging.put_config` (provider + secrets) → `messaging.get_auth_email_readiness`.
 
 ## Prefer-over
 
@@ -47,6 +54,16 @@ const can = await as.rbac.checkPermission({ projectId, permission: 'logic.write'
 ```
 
 For React components, use `<RequireCapability permission="admin">` from `@agentstack/react`.
+
+## Hosted visitor plane (`/s/{project_id}/` games & shops)
+
+**Not the same as MCP operator auth.** Browser players use embedded login on the hosted page:
+
+1. `POST /api/auth/login` with tenant `project_id` (or SDK `auth.login` in the game bundle).
+2. `POST /api/hosted-apps/{project_id}/session` with Bearer JWT → `hosted_app` cookie (`mintHostedAppSession` in `@agentstack/sdk/commerce/hosted`).
+3. `POST /s/{project_id}/mcp` with `credentials: 'include'`.
+
+Do **not** send visitors to `agentstack.tech/login` in another tab for the default game flow. MFA/OAuth/checkout bridge may redirect briefly — see platform **hosted login recipe** docs.
 
 ## Example — signup → assign role → grant 7-day trial
 

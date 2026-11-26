@@ -22,8 +22,8 @@ description: Use when the user asks to upload files, list attachments, check sto
 ## References
 
 - Gene: `frontend.storage.ui.gen1`
-- Live catalog: AgentStack VS Code commands + `GET /mcp/actions`
+- Live catalog: **AgentStack: Sign in with Device Code**
 
 ## Live catalog
 
-Discover actions: `GET https://agentstack.tech/mcp/actions` or AgentStack VS Code commands + `GET /mcp/actions`. Do not hard-code action counts.
+Discover actions: `GET https://agentstack.tech/mcp/actions` or **AgentStack: Sign in with Device Code**. Do not hard-code action counts.

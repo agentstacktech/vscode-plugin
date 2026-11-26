@@ -20,7 +20,7 @@ Support threads use messenger delta plane with `psup_*` channel ids on project 8
 <!-- BEGIN:AUTOGEN-SUPPORT-MATRIX -->
 | Plane | action | when_to_use |
 |-------|--------|-------------|
-| messenger | `social.chat.crdt_state` | Read the current CRDT snapshot + raw updates for a channel. |
+| messenger | `social.chat.crdt_state` | Read the CRDT snapshot and update log for a channel. |
 | messenger | `social.chat.crdt_update` | Apply a Y.js CRDT update to a channel's shared document (bodies / pins / deletes). |
 | messenger | `social.chat.delta` | Unified incremental delta for a messenger channel — one call returns new messages, |
 | messenger | `social.chat.history` | Messenger channel history — use social.support.history for support tickets. |
@@ -35,7 +35,9 @@ Support threads use messenger delta plane with `psup_*` channel ids on project 8
 | messenger | `social.chat.read_get` | Get last-read state for a channel for the current user. |
 | messenger | `social.chat.read_set` | Update last-read pointer (read receipt) for a channel. |
 | messenger | `social.chat.unpin` | Unpin a message in a channel. |
+| user | `social.support.ai_binding_health` | After social.support.config.patch, confirm the bound agent and mode. |
 | staff | `social.support.assign` | Staff: assign ticket to staff user id or unassign (null). |
+| user | `social.support.config.patch` | Bind one project agent as support AI. Do not also set chat triggers on that agent. |
 | user | `social.support.eligibility` | Batch: which home projects expose support lounge vs private psup. |
 | user | `social.support.history` | Read caller's psup thread (user plane) — pair with social.support.send. |
 | staff | `social.support.inbox` | Staff desk: list open support tickets for a project. |

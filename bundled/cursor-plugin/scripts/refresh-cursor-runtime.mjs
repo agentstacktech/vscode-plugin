@@ -8,7 +8,7 @@
  *
  * Usage:
  *   node scripts/refresh-cursor-runtime.mjs           # diagnose
- *   node scripts/refresh-cursor-runtime.mjs --fix    # strip $schema + sync manifests
+ *   node scripts/refresh-cursor-runtime.mjs --fix    # sync manifests + full package mirror when stale
  *   node scripts/refresh-cursor-runtime.mjs --purge   # delete agentstack cache dirs
  */
 import fs from 'fs';
@@ -16,6 +16,7 @@ import path from 'path';
 import os from 'os';
 import { fileURLToPath } from 'url';
 import { pluginMcpOAuthError, pluginMcpPointerError } from '../plugins/agentstack/lib/plugin-kernel/mcpConfig.mjs';
+import { syncPluginRuntimeMcpBearerFromUser } from '../plugins/agentstack/lib/plugin-kernel/pluginMcpRuntimeSync.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN = path.join(ROOT, 'plugins', 'agentstack');
@@ -31,9 +32,12 @@ const AUTH_SLICE = [
   'hooks/scripts/session-start.mjs',
   'hooks/scripts/device-code.mjs',
   'lib/plugin-kernel/mcpConfig.mjs',
+  'lib/plugin-kernel/pluginMcpRuntimeSync.mjs',
   'lib/plugin-kernel/deviceCodeClient.mjs',
-  'mcp.json',
+  // mcp.json: plugin cache URL-only for OAuth Connect (--fix clears stale Bearer mirrors); PAT stays in ~/.cursor/mcp.json.
   '.cursor-plugin/plugin.json',
+  'mcp.json',
+  'assets/icon.png',
   'assets/logo.png',
   'commands/agentstack-authorize.md',
   'rules/agentstack-prefer.mdc',
@@ -42,6 +46,7 @@ const AUTH_SLICE = [
 
 const fix = process.argv.includes('--fix');
 const purge = process.argv.includes('--purge');
+const COPY_SKIP = new Set(['.git', 'node_modules']);
 
 let fails = 0;
 let fixed = 0;
@@ -97,6 +102,81 @@ function stripSchemaWrite(filePath, sotPath) {
   return true;
 }
 
+function countSkillDirs(pluginRoot) {
+  const skills = path.join(pluginRoot, 'skills');
+  if (!fs.existsSync(skills)) return -1;
+  return fs.readdirSync(skills, { withFileTypes: true }).filter((e) => e.isDirectory()).length;
+}
+
+function copyPackageRecursive(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (COPY_SKIP.has(entry.name)) continue;
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyPackageRecursive(from, to);
+    else fs.copyFileSync(from, to);
+  }
+}
+
+/** Package roots Cursor may execute (cache extract, marketplace mirror, not SoT link). */
+function discoverAgentstackPackageRoots() {
+  const roots = new Set();
+  if (!fs.existsSync(CURSOR_PLUGINS)) return roots;
+  for (const file of walkJson(CURSOR_PLUGINS)) {
+    const norm = file.replace(/\\/g, '/');
+    if (!norm.toLowerCase().includes('agentstack')) continue;
+    if (!norm.endsWith('/.cursor-plugin/plugin.json')) continue;
+    roots.add(path.dirname(path.dirname(file)));
+  }
+  return roots;
+}
+
+function mirrorPackageIfStale(pluginRoot) {
+  if (samePath(pluginRoot, PLUGIN)) return;
+  const sotSkills = countSkillDirs(PLUGIN);
+  const destSkills = countSkillDirs(pluginRoot);
+  if (sotSkills < 0) return;
+
+  let stale = destSkills !== sotSkills;
+  if (!stale) {
+    const sotHooks = loadJson(SOT_HOOKS);
+    const destHooks = loadJson(path.join(pluginRoot, 'hooks', 'hooks.json'));
+    stale = !!(sotHooks && destHooks && JSON.stringify(sotHooks) !== JSON.stringify(destHooks));
+  }
+  if (!stale) return;
+
+  fail(`${pluginRoot}: package stale (skills ${destSkills}/${sotSkills})`);
+  if (!fix) return;
+  copyPackageRecursive(PLUGIN, pluginRoot);
+  fixed += 1;
+  ok(`mirrored full package → ${pluginRoot} (${sotSkills} skills)`);
+}
+
+function syncMarketplaceIndexes() {
+  const sot = loadJson(SOT_MARKETPLACE);
+  if (!sot) return;
+  const sotVer = String(sot.metadata?.version || sot.plugins?.[0]?.version || '');
+  for (const file of walkJson(CURSOR_PLUGINS)) {
+    if (path.basename(file) !== 'marketplace.json') continue;
+    const n = file.replace(/\\/g, '/').toLowerCase();
+    if (!n.includes('agentstack') && !n.includes('/marketplaces/')) continue;
+    const j = loadJson(file);
+    if (!j) continue;
+    const ver = String(j.metadata?.version || j.plugins?.[0]?.version || '');
+    const needsWrite =
+      j.$schema !== undefined ||
+      (sotVer && ver && ver !== sotVer) ||
+      (sot.plugins?.[0]?.logo && j.plugins?.[0]?.logo !== sot.plugins[0].logo);
+    if (!needsWrite) {
+      ok(`marketplace.json version=${ver || '?'} @ ${file}`);
+      continue;
+    }
+    fail(`${file}: marketplace drift (version=${ver || '?'} SoT=${sotVer})`);
+    if (fix) stripSchemaWrite(file, SOT_MARKETPLACE);
+  }
+}
+
 function syncAuthSlice(pluginRoot) {
   if (samePath(pluginRoot, PLUGIN)) return;
   for (const rel of AUTH_SLICE) {
@@ -111,7 +191,11 @@ function syncAuthSlice(pluginRoot) {
       /* missing in cache */
     }
     if (b && a.equals(b)) continue;
-    fail(`${dest}: auth-slice drift (${rel})`);
+    if (!fix) {
+      fail(
+        `${dest}: auth-slice drift (${rel}) — plugin-agentstack-* may show 0 tools until refresh-cursor-runtime.mjs --fix + Reload`,
+      );
+    }
     if (fix) {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, a);
@@ -121,7 +205,7 @@ function syncAuthSlice(pluginRoot) {
   }
 }
 
-function scanAndFix() {
+async function scanAndFix() {
   if (!fs.existsSync(CURSOR_PLUGINS)) {
     fail(`no ${CURSOR_PLUGINS}`);
     return;
@@ -209,11 +293,24 @@ function scanAndFix() {
   }
   for (const root of pluginRoots) syncAuthSlice(root);
 
+  syncMarketplaceIndexes();
+  for (const root of discoverAgentstackPackageRoots()) {
+    mirrorPackageIfStale(root);
+  }
+
   for (const file of walkJson(CURSOR_PLUGINS)) {
     const n = file.replace(/\\/g, '/').toLowerCase();
     if (path.basename(n) !== 'mcp.json') continue;
     if (!n.includes('agentstack')) continue;
     if (samePath(file, SOT_MCP)) continue;
+    const isRuntimeCache =
+      n.includes('.cursor/plugins/') &&
+      !n.includes('provided_plugins') &&
+      (n.includes('/cache/') || n.includes('/marketplaces/') || n.includes('/local/'));
+    if (isRuntimeCache) {
+      ok(`plugin cache mcp.json (OAuth URL-only) @ ${path.basename(path.dirname(file))}`);
+      continue;
+    }
     const cfg = loadJson(file);
     const err = pluginMcpOAuthError(cfg);
     if (err) {
@@ -227,6 +324,22 @@ function scanAndFix() {
       } else {
         ok(`oauth-safe plugin mcp.json @ ${file}`);
       }
+    }
+  }
+
+  if (fix) {
+    try {
+      const sync = await syncPluginRuntimeMcpBearerFromUser();
+      for (const f of sync.updated) {
+        ok(`plugin mcp.json OAuth URL-only: ${f}`);
+        fixed += 1;
+      }
+      for (const e of sync.errors) {
+        if (String(e).startsWith('cleared invalid Bearer')) warn(e);
+        else fail(e);
+      }
+    } catch (e) {
+      fail(`plugin oauth reset: ${e.message}`);
     }
   }
 }
@@ -248,12 +361,13 @@ function purgeCaches() {
   warn('marketplaces/ snapshot left in place; --fix syncs manifests from SoT');
 }
 
+const main = async () => {
 console.log('AgentStack Cursor runtime refresh\n');
 console.log(`SoT plugin: ${PLUGIN}`);
 console.log(`Cursor:     ${CURSOR_PLUGINS}\n`);
 
 if (purge) purgeCaches();
-scanAndFix();
+await scanAndFix();
 
 console.log(`\nsummary: fails=${fails} fixed=${fixed}`);
 if (fix || purge) {
@@ -276,7 +390,7 @@ if (fix || purge) {
   console.log(`
 Next:
   1. Cursor → Developer: Reload Window
-  2. Confirm plugin shows 0.4.18 without "$schema" error; MCP appears in the plugin panel
+  2. Confirm plugin shows ${loadJson(SOT_PLUGIN_JSON)?.version || 'SoT'} without load errors; MCP appears in the plugin panel
   3. Click Connect on plugin AgentStack MCP, or /agentstack-authorize
 `);
   process.exit(fails ? 1 : 0);
@@ -292,3 +406,9 @@ Next:
   process.exit(1);
 }
 process.exit(0);
+};
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

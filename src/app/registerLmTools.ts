@@ -27,6 +27,8 @@ export function registerLmTools(context: vscode.ExtensionContext, store: Disposa
     }
   };
 
+  // VS Code language-model wrapper. MCP itself is one tool (agentstack.execute).
+  // This host tool only calls projects.get_projects through that tool.
   store.add(
     lmApi.registerTool("agentstack_get_projects", {
       prepareInvocation: async () => ({ invocationMessage: "Listing AgentStack projects…" }),

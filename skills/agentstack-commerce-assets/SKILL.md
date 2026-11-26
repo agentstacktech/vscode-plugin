@@ -19,4 +19,4 @@ description: Use when the user wants digital goods, asset presets, inventory wiz
 
 ## Live catalog
 
-Discover actions: `GET https://agentstack.tech/mcp/actions` or AgentStack VS Code commands + `GET /mcp/actions`. Do not hard-code action counts.
+Discover actions: `GET https://agentstack.tech/mcp/actions` or **AgentStack: Sign in with Device Code**. Do not hard-code action counts.
